@@ -1,0 +1,143 @@
+# Builds the FLINT Windows setup and publishes it as a release of this repository (the update feed the app reads).
+#
+# Builds run here because Actions on a public repository are free. The source code is never in this repository:
+# it is put in a DRAFT release (drafts are only visible to the owner), read by this workflow with its own token,
+# and the draft is deleted when the build ends. No cache and no artifacts are kept (both can be read by others).
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "Name of the draft release that holds source.tar.gz and notes.txt"
+        required: true
+      required:
+        description: "Force every user to update"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: "1"
+  RELEASE_REPO: ${{ github.repository }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 170
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Source (from the owner's draft release)
+        env:
+          SRC: ${{ inputs.source }}
+        run: |
+          $rel = (gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=50" | ConvertFrom-Json) |
+            Where-Object { $_.draft -and $_.name -eq $env:SRC } | Select-Object -First 1
+          if (-not $rel) { throw "No draft release named $env:SRC" }
+          "$($rel.id)" | Out-File -Encoding ascii "$env:RUNNER_TEMP\draft_id.txt"
+          foreach ($a in $rel.assets) {
+            curl.exe -sSfL -H "Authorization: Bearer $env:GH_TOKEN" -H "Accept: application/octet-stream" `
+              -o "$env:RUNNER_TEMP\$($a.name)" "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/assets/$($a.id)"
+            if ($LASTEXITCODE -ne 0) { throw "Download of $($a.name) failed" }
+          }
+          tar -xzf "$env:RUNNER_TEMP\source.tar.gz" -C .
+          if ($LASTEXITCODE -ne 0) { throw "Could not unpack the source" }
+          Copy-Item "$env:RUNNER_TEMP\notes.txt" notes_in.txt
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Version and notes
+        id: meta
+        env:
+          REQUIRED_INPUT: ${{ inputs.required }}
+        run: |
+          $ver = (python app/build/_common.py).Trim()
+          $tag = "v$ver"
+          gh release view $tag -R $env:GITHUB_REPOSITORY 2>$null
+          if ($LASTEXITCODE -eq 0) { throw "$tag is already released" }
+          $global:LASTEXITCODE = 0
+          $notes = (Get-Content notes_in.txt -Raw -Encoding utf8)
+          $notes = (($notes -split "`r?`n") | Where-Object { $_ -notmatch '^\s*(Co-Authored-By|Signed-off-by):' } | Out-String).Trim()
+          if (-not $notes) { $notes = "FLINT $ver" }
+          $required = ($env:REQUIRED_INPUT -eq "true") -or ($notes -match "\[required\]")
+          $notes = ($notes -replace "\s*\[required\]\s*", " ").Trim()
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "required=$required" >> $env:GITHUB_OUTPUT
+          $notes | Out-File -Encoding utf8 notes.txt
+
+      - name: Install packages
+        run: python -m pip install --disable-pip-version-check -q -r app/requirements.txt "nuitka>=2.6" "pyinstaller>=6.10,<7"
+
+      - name: Inno Setup
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; if ($LASTEXITCODE -ne 0) { throw "Inno Setup install failed" } }
+
+      - name: Build (Nuitka machine-code compile + Inno Setup)
+        shell: cmd
+        run: app\build\windows\build.bat
+
+      - name: Run the compiled app (30 s, must not crash)
+        env:
+          HTTPS_PROXY: "http://127.0.0.1:9"
+          HTTP_PROXY: "http://127.0.0.1:9"
+          NO_PROXY: ""
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid())
+          New-Item -ItemType Directory $tmp | Out-Null
+          $env:APPDATA = $tmp; $env:LOCALAPPDATA = $tmp
+          $key = (python app/build/keygen.py 1).Trim()
+          $cfg = (python -c "import sys; sys.path.insert(0, 'app'); from app.config import app_data_dir; print(app_data_dir() / 'config.json')").Trim()
+          python -c "import json, sys, pathlib; p = pathlib.Path(sys.argv[1]); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(json.dumps({'language': 'en', 'accent': '#e11d2e', 'design_version': 19, 'license': {'key': sys.argv[2], 'name': 'CI', 'activated': 1700000000}, 'check_updates': False}), 'utf-8')" $cfg $key
+          $p = Start-Process -FilePath "dist\FLINT\FLINT.exe" -PassThru
+          Start-Sleep -Seconds 30
+          $crash = Get-ChildItem $tmp -Recurse -Filter crash.log -ErrorAction SilentlyContinue
+          if ($crash) { throw "the compiled app wrote a crash log" }
+          if ($p.HasExited) { throw "the compiled app closed by itself (exit code $($p.ExitCode))" }
+          Stop-Process -Id $p.Id -Force
+          $reached = Get-ChildItem $tmp -Recurse -Filter *.log | Select-String -SimpleMatch "Key check: "
+          if ($reached) { throw "the compiled app reached a key server with the test key" }
+          $saved = Get-Content $cfg -Raw | ConvertFrom-Json
+          if ($saved.language -ne "en" -or $saved.design_version -ne 25 -or $saved.accent -ne "#ffffff") { throw "the old config was not moved to FLINT's look" }
+          Write-Output "The compiled app ran for 30 seconds without problems"
+
+      - name: Setup files and latest.json
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $setup = "dist/FLINT-Setup-$ver.exe"
+          if (-not (Test-Path $setup)) { throw "$setup was not built" }
+          Copy-Item $setup "dist/FLINT-Setup.exe"
+          $url = "https://github.com/$env:RELEASE_REPO/releases/download/v$ver/FLINT-Setup-$ver.exe"
+          $cmd = @("app/build/make_manifest.py", $setup, "--url", $url, "--notes", (Get-Content notes.txt -Raw).Trim(), "-o", "dist/latest.json")
+          if ("${{ steps.meta.outputs.required }}" -eq "True") { $cmd += "--required" }
+          python @cmd
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: FLINT ${{ steps.meta.outputs.version }}
+          body_path: notes.txt
+          files: |
+            dist/FLINT-Setup-${{ steps.meta.outputs.version }}.exe
+            dist/FLINT-Setup.exe
+            dist/latest.json
+
+      - name: Delete the source draft
+        if: always()
+        run: |
+          $f = "$env:RUNNER_TEMP\draft_id.txt"
+          if (Test-Path $f) { gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/releases/$((Get-Content $f).Trim())" }
+          Remove-Item -Recurse -Force app -ErrorAction SilentlyContinue
