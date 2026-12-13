@@ -15,6 +15,10 @@ on:
         description: "Force every user to update"
         type: boolean
         default: false
+      test:
+        description: "Test build for the owner only: a hidden draft with the setup, no update for anyone"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -125,6 +129,7 @@ jobs:
           python @cmd
 
       - name: Publish the release
+        if: ${{ !inputs.test }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
@@ -134,6 +139,13 @@ jobs:
             dist/FLINT-Setup-${{ steps.meta.outputs.version }}.exe
             dist/FLINT-Setup.exe
             dist/latest.json
+
+      - name: Test build (a hidden draft only the owner sees; latest.json is not published, so nobody updates)
+        if: ${{ inputs.test }}
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          gh release create "test-v$ver" "dist/FLINT-Setup-$ver.exe" --draft --title "FLINT $ver (test)" --notes-file notes.txt -R $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw "Could not upload the test build" }
 
       - name: Delete the source draft
         if: always()
