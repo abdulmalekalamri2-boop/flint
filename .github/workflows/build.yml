@@ -128,6 +128,13 @@ jobs:
           if ("${{ steps.meta.outputs.required }}" -eq "True") { $cmd += "--required" }
           python @cmd
 
+      - name: Microsoft Store package (built only once app/build/windows/store_identity.json is filled in)
+        run: |
+          if (Test-Path app/build/windows/make_msix.py) {
+            python app/build/windows/make_msix.py
+            if ($LASTEXITCODE -ne 0) { throw "The Microsoft Store package failed" }
+          }
+
       - name: Publish the release
         if: ${{ !inputs.test }}
         uses: softprops/action-gh-release@v2
@@ -146,6 +153,17 @@ jobs:
           $ver = "${{ steps.meta.outputs.version }}"
           gh release create "test-v$ver" "dist/FLINT-Setup-$ver.exe" --draft --title "FLINT $ver (test)" --notes-file notes.txt -R $env:GITHUB_REPOSITORY
           if ($LASTEXITCODE -ne 0) { throw "Could not upload the test build" }
+
+      # the .msix is unsigned (the Store signs it), so it is never a public download: a hidden draft only the owner
+      # sees, to upload in Partner Center > the app > Packages
+      - name: Store package for the owner (a hidden draft)
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $msix = "dist/FLINT-Store-$ver.msix"
+          if (Test-Path $msix) {
+            gh release create "store-v$ver" $msix --draft --title "FLINT $ver for the Microsoft Store" --notes "Upload this file in Partner Center: the app, Packages." -R $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) { throw "Could not upload the Store package" }
+          }
 
       - name: Delete the source draft
         if: always()
