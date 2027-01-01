@@ -95,10 +95,27 @@ jobs:
           if ($page.tickets -ne $true) { throw "The built engine cannot check a signed key ticket" }
           if ($page.backdrop -notin @("wallpaper", "drawn")) { throw "The backdrop did not settle" }
 
+      - name: The Citizen engine's own checks on Windows
+        if: always()
+        env:
+          HTTPS_PROXY: "http://127.0.0.1:9"
+          HTTP_PROXY: "http://127.0.0.1:9"
+          NO_PROXY: ""
+          X9RB_LICENSE_SERVER: "http://127.0.0.1:9"
+        run: |
+          # what the checks print names source files: it goes to the hidden draft, and only the count comes here
+          New-Item -ItemType Directory -Force "desktop\dist" | Out-Null
+          $env:FLINT_TEST_NO_TEMPLATE = "1"
+          cmd /c "python app\tests\test_engine_citizen.py > desktop\dist\engine-checks.txt 2>&1"
+          $code = $LASTEXITCODE
+          $passed = @(Select-String -Path "desktop\dist\engine-checks.txt" -Pattern "^ok - ").Count
+          Set-Content "$env:RUNNER_TEMP\engine-checks.exit" $code
+          Write-Output "engine checks: exit code $code, $passed passed"
+
       - name: The setup for the owner (a hidden draft only the owner sees)
         if: always()
         run: |
-          $files = @("desktop\dist\FLINT-Light-Trial-Setup.exe", "desktop\dist\window.png", "desktop\dist\report.json", "desktop\dist\stacks.txt") | Where-Object { Test-Path $_ }
+          $files = @("desktop\dist\FLINT-Light-Trial-Setup.exe", "desktop\dist\window.png", "desktop\dist\report.json", "desktop\dist\stacks.txt", "desktop\dist\engine-checks.txt") | Where-Object { (Test-Path $_) -and (Get-Item $_).Length -gt 0 }
           if (-not $files) { Write-Output "Nothing was built"; exit 0 }
           gh release create "light-shell-trial-$env:GITHUB_RUN_NUMBER" @files --draft --title "FLINT Light trial $env:GITHUB_RUN_NUMBER" `
             --notes "A trial of the light shell for the owner. Not a release: no update feed points here." -R $env:GITHUB_REPOSITORY
@@ -110,3 +127,8 @@ jobs:
           $f = "$env:RUNNER_TEMP\draft_id.txt"
           if (Test-Path $f) { gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/releases/$((Get-Content $f).Trim())" }
           Remove-Item -Recurse -Force app, desktop -ErrorAction SilentlyContinue
+
+      - name: The engine checks passed
+        run: |
+          $f = "$env:RUNNER_TEMP\engine-checks.exit"
+          if (-not (Test-Path $f) -or (Get-Content $f).Trim() -ne "0") { throw "The Citizen engine's checks did not pass on Windows (see engine-checks.txt in the draft)" }
