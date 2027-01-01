@@ -1,0 +1,106 @@
+# The light shell's Windows trial for the owner to look at. Nothing is released and no update feed changes.
+# As in build.yml: the source comes from a DRAFT release and is deleted after; no cache, no artifacts.
+name: light-shell-trial
+
+on:
+  push:
+    branches: [light-shell-trial]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: light-shell-trial
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: "1"
+  GH_TOKEN: ${{ github.token }}
+  SRC: src-light-shell-trial
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Source (from the owner's draft release)
+        run: |
+          $rel = (gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=50" | ConvertFrom-Json) |
+            Where-Object { $_.draft -and $_.name -eq $env:SRC } | Select-Object -First 1
+          if (-not $rel) { throw "No draft release named $env:SRC" }
+          "$($rel.id)" | Out-File -Encoding ascii "$env:RUNNER_TEMP\draft_id.txt"
+          $a = $rel.assets | Where-Object { $_.name -eq "source.tar.gz" } | Select-Object -First 1
+          if (-not $a) { throw "The draft holds no source.tar.gz" }
+          curl.exe -sSfL -H "Authorization: Bearer $env:GH_TOKEN" -H "Accept: application/octet-stream" `
+            -o "$env:RUNNER_TEMP\source.tar.gz" "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/assets/$($a.id)"
+          if ($LASTEXITCODE -ne 0) { throw "Download of the source failed" }
+          tar -xzf "$env:RUNNER_TEMP\source.tar.gz" -C .
+          if ($LASTEXITCODE -ne 0) { throw "Could not unpack the source" }
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install packages (the engine's own, without Qt)
+        run: |
+          Get-Content app/requirements.txt | Where-Object { $_ -notmatch '^(PySide6|imageio-ffmpeg|PyMySQL)' } | Out-File -Encoding ascii "$env:RUNNER_TEMP\req.txt"
+          python -m pip install --disable-pip-version-check -q -r "$env:RUNNER_TEMP\req.txt" "pyinstaller>=6.10,<7"
+          if ($LASTEXITCODE -ne 0) { throw "pip failed" }
+
+      - name: Inno Setup
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; if ($LASTEXITCODE -ne 0) { throw "Inno Setup install failed" } }
+
+      - name: Build
+        run: desktop\windows\build.ps1
+
+      - name: Run it (its own self-test; there is no game here, so it ends at a notice)
+        env:
+          HTTPS_PROXY: "http://127.0.0.1:9"
+          HTTP_PROXY: "http://127.0.0.1:9"
+          NO_PROXY: ""
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid())
+          New-Item -ItemType Directory $tmp | Out-Null
+          $env:APPDATA = $tmp; $env:LOCALAPPDATA = $tmp
+          $report = Join-Path $tmp "report.json"
+          $p = Start-Process -FilePath "desktop\dist\FLINT\flint-desktop.exe" -ArgumentList "--self-test", "`"$report`"" -PassThru
+          for ($i = 0; $i -lt 90 -and -not (Test-Path $report) -and -not $p.HasExited; $i++) { Start-Sleep -Seconds 1 }
+          Start-Sleep -Seconds 4
+          try {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("desktop\dist\window.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          } catch { Write-Output "No picture of the screen could be taken" }
+          if ($p.HasExited) { throw "The shell closed by itself (exit code $($p.ExitCode))" }
+          Stop-Process -Id $p.Id -Force
+          Get-Process flint-engine -ErrorAction SilentlyContinue | Stop-Process -Force
+          if (-not (Test-Path $report)) { throw "The page wrote no report in 90 seconds" }
+          Copy-Item $report "desktop\dist\report.json"
+          $page = (Get-Content $report -Raw | ConvertFrom-Json).page
+          Write-Output "state $($page.state), backdrop $($page.backdrop), window $($page.window -join 'x')"
+          # a runner with no graphics card may have no WebGL: the page then says so instead of asking for the folder
+          if ($page.state -notin @("nogame", "nowebgl")) { throw "Expected the folder notice, got $($page.state)" }
+          if ($page.backdrop -notin @("wallpaper", "drawn")) { throw "The backdrop did not settle" }
+
+      - name: The setup for the owner (a hidden draft only the owner sees)
+        if: always()
+        run: |
+          $files = @("desktop\dist\FLINT-Light-Trial-Setup.exe", "desktop\dist\window.png", "desktop\dist\report.json") | Where-Object { Test-Path $_ }
+          if (-not $files) { Write-Output "Nothing was built"; exit 0 }
+          gh release create "light-shell-trial-$env:GITHUB_RUN_NUMBER" @files --draft --title "FLINT Light trial $env:GITHUB_RUN_NUMBER" `
+            --notes "A trial of the light shell for the owner. Not a release: no update feed points here." -R $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw "Could not upload the trial" }
+
+      - name: Delete the source draft
+        if: always()
+        run: |
+          $f = "$env:RUNNER_TEMP\draft_id.txt"
+          if (Test-Path $f) { gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/releases/$((Get-Content $f).Trim())" }
+          Remove-Item -Recurse -Force app, desktop -ErrorAction SilentlyContinue
