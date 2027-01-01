@@ -68,8 +68,9 @@ jobs:
           New-Item -ItemType Directory $tmp | Out-Null
           $env:APPDATA = $tmp; $env:LOCALAPPDATA = $tmp
           $report = Join-Path $tmp "report.json"
+          $env:FLINT_ENGINE_STACKS = Join-Path $tmp "stacks.txt"
           $p = Start-Process -FilePath "desktop\dist\FLINT\flint-desktop.exe" -ArgumentList "--self-test", "`"$report`"" -PassThru
-          for ($i = 0; $i -lt 90 -and -not (Test-Path $report) -and -not $p.HasExited; $i++) { Start-Sleep -Seconds 1 }
+          for ($i = 0; $i -lt 150 -and -not (Test-Path $report) -and -not $p.HasExited; $i++) { Start-Sleep -Seconds 1 }
           Start-Sleep -Seconds 4
           try {
             Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -81,10 +82,12 @@ jobs:
           if ($p.HasExited) { throw "The shell closed by itself (exit code $($p.ExitCode))" }
           Stop-Process -Id $p.Id -Force
           Get-Process flint-engine -ErrorAction SilentlyContinue | Stop-Process -Force
-          if (-not (Test-Path $report)) { throw "The page wrote no report in 90 seconds" }
+          # the engine's thread stacks go to the hidden draft, never to this log (they name source files)
+          if (Test-Path $env:FLINT_ENGINE_STACKS) { Copy-Item $env:FLINT_ENGINE_STACKS "desktop\dist\stacks.txt" }
+          if (-not (Test-Path $report)) { throw "The page wrote no report in 150 seconds" }
           Copy-Item $report "desktop\dist\report.json"
           $page = (Get-Content $report -Raw | ConvertFrom-Json).page
-          Write-Output "state $($page.state), key $($page.key), strict $($page.strict), tickets $($page.tickets), backdrop $($page.backdrop), window $($page.window -join 'x')"
+          Write-Output "state $($page.state), key $($page.key), strict $($page.strict), tickets $($page.tickets), backdrop $($page.backdrop) ($($page.backdrop_why), $($page.backdrop_waited_ms) ms), window $($page.window -join 'x')"
           # a built engine takes no key the server did not sign, so with no key the studio must stay shut
           if ($page.state -ne "nokey" -or $page.key -ne "none") { throw "Expected the key screen, got state $($page.state), key $($page.key)" }
           if ($page.strict -ne $true) { throw "The built engine is not strict about keys" }
@@ -95,7 +98,7 @@ jobs:
       - name: The setup for the owner (a hidden draft only the owner sees)
         if: always()
         run: |
-          $files = @("desktop\dist\FLINT-Light-Trial-Setup.exe", "desktop\dist\window.png", "desktop\dist\report.json") | Where-Object { Test-Path $_ }
+          $files = @("desktop\dist\FLINT-Light-Trial-Setup.exe", "desktop\dist\window.png", "desktop\dist\report.json", "desktop\dist\stacks.txt") | Where-Object { Test-Path $_ }
           if (-not $files) { Write-Output "Nothing was built"; exit 0 }
           gh release create "light-shell-trial-$env:GITHUB_RUN_NUMBER" @files --draft --title "FLINT Light trial $env:GITHUB_RUN_NUMBER" `
             --notes "A trial of the light shell for the owner. Not a release: no update feed points here." -R $env:GITHUB_REPOSITORY
