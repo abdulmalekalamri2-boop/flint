@@ -58,7 +58,7 @@ jobs:
       - name: Build
         run: desktop\windows\build.ps1
 
-      - name: Run it (its own self-test; there is no game here, so it ends at a notice)
+      - name: Run it (its own self-test; there is no key here, so it ends at the key screen)
         env:
           HTTPS_PROXY: "http://127.0.0.1:9"
           HTTP_PROXY: "http://127.0.0.1:9"
@@ -84,9 +84,12 @@ jobs:
           if (-not (Test-Path $report)) { throw "The page wrote no report in 90 seconds" }
           Copy-Item $report "desktop\dist\report.json"
           $page = (Get-Content $report -Raw | ConvertFrom-Json).page
-          Write-Output "state $($page.state), backdrop $($page.backdrop), window $($page.window -join 'x')"
-          # a runner with no graphics card may have no WebGL: the page then says so instead of asking for the folder
-          if ($page.state -notin @("nogame", "nowebgl")) { throw "Expected the folder notice, got $($page.state)" }
+          Write-Output "state $($page.state), key $($page.key), strict $($page.strict), tickets $($page.tickets), backdrop $($page.backdrop), window $($page.window -join 'x')"
+          # a built engine takes no key the server did not sign, so with no key the studio must stay shut
+          if ($page.state -ne "nokey" -or $page.key -ne "none") { throw "Expected the key screen, got state $($page.state), key $($page.key)" }
+          if ($page.strict -ne $true) { throw "The built engine is not strict about keys" }
+          # without a way to check the server's signature every buyer would stop at the key screen
+          if ($page.tickets -ne $true) { throw "The built engine cannot check a signed key ticket" }
           if ($page.backdrop -notin @("wallpaper", "drawn")) { throw "The backdrop did not settle" }
 
       - name: The setup for the owner (a hidden draft only the owner sees)
