@@ -95,7 +95,7 @@ jobs:
           if ($page.tickets -ne $true) { throw "The built engine cannot check a signed key ticket" }
           if ($page.backdrop -notin @("wallpaper", "drawn")) { throw "The backdrop did not settle" }
 
-      - name: The Citizen engine's own checks on Windows
+      - name: The engine's own checks on Windows (Citizen, Maps, Vehicles; no game on the runner)
         if: always()
         env:
           HTTPS_PROXY: "http://127.0.0.1:9"
@@ -106,8 +106,11 @@ jobs:
           # what the checks print names source files: it goes to the hidden draft, and only the count comes here
           New-Item -ItemType Directory -Force "desktop\dist" | Out-Null
           $env:FLINT_TEST_NO_TEMPLATE = "1"
-          cmd /c "python app\tests\test_engine_citizen.py > desktop\dist\engine-checks.txt 2>&1"
-          $code = $LASTEXITCODE
+          $code = 0
+          foreach ($t in @("test_engine_citizen", "test_engine_map", "test_engine_vehicle")) {
+            cmd /c "python app\tests\${t}.py >> desktop\dist\engine-checks.txt 2>&1"
+            if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE; Write-Output "${t}: exit code $LASTEXITCODE" }
+          }
           $passed = @(Select-String -Path "desktop\dist\engine-checks.txt" -Pattern "^ok - ").Count
           Set-Content "$env:RUNNER_TEMP\engine-checks.exit" $code
           Write-Output "engine checks: exit code $code, $passed passed"
@@ -131,4 +134,4 @@ jobs:
       - name: The engine checks passed
         run: |
           $f = "$env:RUNNER_TEMP\engine-checks.exit"
-          if (-not (Test-Path $f) -or (Get-Content $f).Trim() -ne "0") { throw "The Citizen engine's checks did not pass on Windows (see engine-checks.txt in the draft)" }
+          if (-not (Test-Path $f) -or (Get-Content $f).Trim() -ne "0") { throw "The engine's checks did not pass on Windows (see engine-checks.txt in the draft)" }
